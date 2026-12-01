@@ -84,8 +84,8 @@ pub enum SimError {
         /// Offending bits.
         bits: u8,
     },
-    /// The value is not valid BCD or is out of the range in Figure 1. The datasheet says
-    /// illogical time and date entries result in undefined operation.
+    /// The value is not valid BCD or is out of the range in Figure 1 (see "Clock and
+    /// Calendar", p. 12, on time and date entries outside these ranges).
     IllegalValue {
         /// Register name.
         name: &'static str,
@@ -101,8 +101,8 @@ pub enum SimError {
         /// Two-digit year.
         year: u8,
     },
-    /// The mask bits of an alarm form a combination not listed in Table 2, which the datasheet
-    /// says results in illogical operation.
+    /// The mask bits of an alarm form a combination not listed in Table 2 (see "Alarms",
+    /// p. 12, on such combinations).
     IllegalAlarmMask {
         /// The alarm.
         alarm: Alarm,
@@ -499,9 +499,10 @@ impl Ds3231Sim {
                 }
                 Operation::Read(buf) => {
                     if prev_write {
-                        // Repeated START: the user buffer is synchronised again. The datasheet
-                        // says "on any START"; that this includes a repeated START is the
-                        // simulator's reading (UNVERIFIED against datasheet).
+                        // Repeated START: the user buffer is synchronised again. Page 12
+                        // ("Clock and Calendar") says the buffers synchronise on a START; that
+                        // this includes a repeated START is the simulator's reading
+                        // (UNVERIFIED against datasheet).
                         self.buffer.copy_from_slice(&regs.r[..7]);
                     }
                     for b in buf.iter_mut() {
@@ -517,9 +518,9 @@ impl Ds3231Sim {
         if conv_started && regs.r[usize::from(addr::STATUS)] & bit::BSY != 0 {
             return Err(SimError::ConversionBusy);
         }
-        // CONV cannot be cleared by the host while a conversion runs: it "remains at a 1 from
-        // the time it is written until the conversion is finished". That a written 0 is ignored
-        // is the simulator's reading of that sentence (UNVERIFIED against datasheet).
+        // CONV cannot be cleared by the host while a conversion runs: page 13 ("Control
+        // Register (0Eh)", bit 5) says CONV stays 1 until the conversion ends. That a written 0
+        // is ignored is the simulator's reading of that passage (UNVERIFIED against datasheet).
         if old_control & bit::CONV != 0 && new_control & bit::CONV == 0 {
             regs.r[usize::from(addr::CONTROL)] |= bit::CONV;
         }
@@ -566,7 +567,8 @@ impl I2c for Ds3231Sim {
             Ok(commit) => {
                 self.regs = commit.regs;
                 if commit.seconds_written {
-                    // "The countdown chain is reset whenever the seconds register is written."
+                    // Writing the seconds register resets the countdown chain ("Clock and
+                    // Calendar", p. 12).
                     self.sub_ms = 0;
                 }
                 if commit.conv_started && self.conversion_left.is_none() {

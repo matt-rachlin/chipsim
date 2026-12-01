@@ -69,8 +69,8 @@ const RX_HEADER_LEN: usize = 6;
 /// bytes, so the wait lasts at least 100 000 x 16 SPI clocks (about 0.2 s at 8 MHz) plus the
 /// host's per-transaction overhead.
 pub const TX_POLL_LIMIT: u32 = 100_000;
-/// Late collision retries after the first attempt, the bound in errata issue 13 Example 1
-/// (DS80349C), "for retrycount = 0 to 15".
+/// Late collision retries after the first attempt: the bound of the retry loop in errata
+/// issue 13 Example 1 (DS80349C), whose counter runs from 0 to 15.
 pub const LATE_COLLISION_RETRIES: u32 = 16;
 /// ESTAT polls after a reset, each followed by a 10 us delay: at least 10 ms in all.
 const CLKRDY_POLL_LIMIT: u32 = 1_000;
