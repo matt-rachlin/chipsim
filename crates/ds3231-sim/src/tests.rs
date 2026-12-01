@@ -273,6 +273,49 @@ fn temperature_conversion() {
     assert_eq!(read_from(&mut sim, 0x11, 2), vec![0xFF, 0xC0]);
 }
 
+#[test]
+fn every_month_end_of_the_century_rolls_over() {
+    // Last second of every month from 2000 to 2099, against the Gregorian reference below.
+    let mut sim = Ds3231Sim::new();
+    for year in 2000..2100i64 {
+        for month in 1..=12i64 {
+            let next = if month == 12 {
+                (year + 1, 1)
+            } else {
+                (year, month + 1)
+            };
+            let last = days_from_civil(next.0, next.1, 1) - 1;
+            let (_, _, d) = civil_from_days(last);
+            write(
+                &mut sim,
+                &[
+                    0x00,
+                    0x59,
+                    0x59,
+                    0x23,
+                    0x01,
+                    to_bcd(d as u8),
+                    to_bcd(month as u8),
+                    to_bcd((year - 2000) as u8),
+                ],
+            )
+            .unwrap();
+            sim.advance_secs(1);
+            let r = read_from(&mut sim, 0x04, 3);
+            let century = if next.0 == 2100 { 0x80 } else { 0x00 };
+            assert_eq!(
+                r,
+                vec![
+                    0x01,
+                    century | to_bcd(next.1 as u8),
+                    to_bcd((next.0 % 100) as u8)
+                ],
+                "{year}-{month}-{d}"
+            );
+        }
+    }
+}
+
 // ---- calendar against an independent reference ----
 
 /// Days since 2000-01-01 for a proleptic Gregorian date (H. Hinnant's days_from_civil).
