@@ -23,6 +23,8 @@
 //!
 //! Not modelled: DMA, built-in self-test, MII scan, power save, the receive filters other than
 //! the CRC check, collisions and timing. The simulator has not been compared with a real chip.
+//!
+//! generated_by: Claude Opus 5.5 (claude-opus-5-5)
 
 use embedded_hal::delay::DelayNs;
 use embedded_hal::spi::{ErrorKind, ErrorType, Operation, SpiDevice};
