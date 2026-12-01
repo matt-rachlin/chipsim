@@ -128,7 +128,9 @@ checks them against the `embedded-hal` 1.0 traits, and CI builds both drivers fo
 use ds3231::{Alarm1, DateTime, Ds3231, HourMode};
 use embedded_hal::i2c::I2c;
 
-/// Set the clock if it lost time, then arm a daily alarm on INT/SQW. Untested on hardware.
+/// Set the clock if it lost time, then arm a daily 07:00:00 alarm on INT/SQW. The alarm is
+/// written in the hour mode the chip is in, and a stale A1F is cleared before the interrupt is
+/// enabled, so INT asserts only when the alarm is due. Untested on hardware.
 pub fn start_rtc<I: I2c>(i2c: I, now: &DateTime) -> Result<Ds3231<I>, ds3231::Error<I::Error>> {
     let mut rtc = Ds3231::new(i2c);
     if rtc.has_been_stopped()? {
@@ -136,13 +138,17 @@ pub fn start_rtc<I: I2c>(i2c: I, now: &DateTime) -> Result<Ds3231<I>, ds3231::Er
         rtc.clear_has_been_stopped_flag()?;
     }
     let daily = Alarm1::HourMinuteSecond { hour: 7, minute: 0, second: 0 };
-    rtc.set_alarm1(&daily, HourMode::H24)?;
+    let mode = rtc.hour_mode()?;
+    rtc.set_alarm1(&daily, mode)?;
+    rtc.clear_alarm1_flag()?;
     rtc.enable_alarm_interrupts(true, false)?;
     Ok(rtc)
 }
 ```
 
-`start_ethernet` in the same file does the same for the ENC28J60: `init`, then `send`.
+`start_ethernet` in the same file does the same for the ENC28J60: `init`, then `send`. The
+`start_rtc` function is tested against the simulator in `examples/tests/start_rtc.rs`, including
+a running clock with a stale A1F, in both hour modes.
 
 ## Testing
 

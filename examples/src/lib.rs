@@ -14,7 +14,9 @@ use embedded_hal::i2c::I2c;
 use embedded_hal::spi::SpiDevice;
 use enc28j60::{Config, Enc28j60};
 
-/// Set the clock if it lost time, then arm a daily alarm on INT/SQW. Untested on hardware.
+/// Set the clock if it lost time, then arm a daily 07:00:00 alarm on INT/SQW. The alarm is
+/// written in the hour mode the chip is in, and a stale A1F is cleared before the interrupt is
+/// enabled, so INT asserts only when the alarm is due. Untested on hardware.
 pub fn start_rtc<I: I2c>(i2c: I, now: &DateTime) -> Result<Ds3231<I>, ds3231::Error<I::Error>> {
     let mut rtc = Ds3231::new(i2c);
     if rtc.has_been_stopped()? {
@@ -26,7 +28,9 @@ pub fn start_rtc<I: I2c>(i2c: I, now: &DateTime) -> Result<Ds3231<I>, ds3231::Er
         minute: 0,
         second: 0,
     };
-    rtc.set_alarm1(&daily, HourMode::H24)?;
+    let mode = rtc.hour_mode()?;
+    rtc.set_alarm1(&daily, mode)?;
+    rtc.clear_alarm1_flag()?;
     rtc.enable_alarm_interrupts(true, false)?;
     Ok(rtc)
 }
