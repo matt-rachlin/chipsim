@@ -42,9 +42,12 @@ so its rows cite headings, figures, tables and pages. No datasheet text is copie
 | Soft reset, then a 1 ms wait | 4.2.7, 11.2; errata issue 2 |
 | Initialisation: buffers, filters, MAC, PHY | 6.0 to 6.6 |
 | Receive buffer starting at `0000h` | 6.1; errata issue 5 |
-| Send a frame and read the transmit status vector | 7.1, Table 7-1; errata issue 12 |
+| Send a frame and read the transmit status vector | 7.1, Table 7-1, 11.3; errata issues 12 and 13 |
+| Transmit reset before every request; poll TXIF or TXERIF, then clear TXRTS | 11.3, 12.1.3, 12.1.4; errata issues 12 and 13, Example 1 |
+| Late collision retried at most 16 times | errata issue 13, Example 1 |
 | Receive a frame with the receive status vector | 7.2, Table 7-3 |
-| Pending packets read from EPKTCNT, not PKTIF | 7.2.4; errata issue 6 |
+| Pending packets read from EPKTCNT, not PKTIF (PKTIF documented as unreliable) | 7.2.4; errata issue 6 |
+| Corrupt receive header (odd or out-of-range next pointer) reported, not followed | 7.2.2 |
 | ERXRDPT always odd | 7.2.4; errata issue 14, Example 2 |
 | Link status (PHSTAT2.LSTAT) | Register 3-6 |
 | Interrupt flags and enables, link change interrupt | 12.1.5, Registers 12-2 and 12-3 |
@@ -76,9 +79,9 @@ enc28j60: init done in 49 SPI transactions
 enc28j60: revision 0x06, link up true
 enc28j60: sent 60 bytes, TSV done=true broadcast=true bytes_on_wire=64
 enc28j60: simulator captured 60 bytes
-enc28j60: looped back, EPKTCNT=1
+enc28j60: harness re-injected the captured frame, EPKTCNT=1
 enc28j60: received 60 bytes, received_ok=true broadcast=true
-enc28j60: loopback frame matches: true
+enc28j60: received frame equals sent frame: true
 
 $ cargo run -q -p chipsim-examples --bin ds3231_clock
 ds3231: power-on OSF=true time 2000-01-01 (day 1) 00:00:00
@@ -93,35 +96,43 @@ ds3231: aging offset -3, square wave 1 Hz, 32 kHz output true
 ds3231: 56 I2C transactions recorded, 0 refused
 ```
 
+The ENC28J60 example does not loop the frame back through the chip: the program, acting as the
+test harness, injects the frame the simulator captured into the simulator's receive FIFO. The
+last line is the program's own comparison of the bytes sent and received.
+
 The DS3231 example sets a fictional 30 April 2031 at 23:59:50 in 12-hour mode (the hours byte
 `71` is 12-hour mode, PM, 11) and lets the simulated clock run across midnight and the month end.
 
 The test suite, same run (lines with zero tests left out):
 
 ```console
-$ cargo test --workspace
+$ cargo test --workspace --locked
+     Running tests/start_rtc.rs (target/debug/deps/start_rtc-bb2c491abf5bdef5)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
      Running tests/driver.rs (target/debug/deps/driver-e9ed4f4a99e44183)
-test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.29s
      Running unittests src/lib.rs (target/debug/deps/ds3231_sim-79c34587d3633f3f)
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.92s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s
      Running tests/driver.rs (target/debug/deps/driver-53a7f6c0b86ba089)
-test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
      Running unittests src/lib.rs (target/debug/deps/enc28j60_sim-052ac98b4b811089)
-test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
    Doc-tests ds3231
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
    Doc-tests enc28j60
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-In order: `ds3231` driver tests, `ds3231-sim` self-tests, `enc28j60` driver tests,
-`enc28j60-sim` self-tests and the two crate doc examples. That is 95 tests in total.
+In order: the `start_rtc` snippet tests, `ds3231` driver tests, `ds3231-sim` self-tests,
+`enc28j60` driver tests, `enc28j60-sim` self-tests and the two crate doc examples. That is 111
+tests in total (3 + 34 + 16 + 32 + 24 + 1 + 1).
 
 ## On a real microcontroller
 
 **Untested on hardware.** The functions below are in `examples/src/lib.rs`, so the compiler
 checks them against the `embedded-hal` 1.0 traits, and CI builds both drivers for
-`thumbv7em-none-eabihf` (Cortex-M4F). Nobody has run them on a board. Pass in the `I2c`,
+`thumbv7em-none-eabihf` (Cortex-M4F) and `thumbv6m-none-eabi` (Cortex-M0). Nobody has run them
+on a board. Pass in the `I2c`,
 `SpiDevice` and `DelayNs` implementations from your HAL.
 
 ```rust
@@ -163,6 +174,12 @@ What was tested, all on the host against the simulators in this repository:
   every month end), set/get round trips of the time, both alarms, the temperature and the aging
   offset (`ds3231`), and random-length packet round trips (`enc28j60`).
 - An exhaustive test rolls the last second of every month from 2000 to 2099 (`ds3231-sim`).
+- Three ENC28J60 silicon errata are modelled as faults a test can switch on
+  (`enc28j60_sim::Errata`): issue 12 (the transmit logic stalls after an abort until TXRST),
+  issue 13 (an abort leaves TXRTS set and TXIF clear) and issue 14 (an even ERXRDPT corrupts the
+  next packet header). The errata give the symptom, not the mechanism; how the simulator produces
+  each one is its own choice, stated on each field. A driver without the work around fails a
+  behaviour test, not only a byte-trace test.
 - Deliberate breaks were tried by hand and reverted, never committed. Each one below made at least
   one test fail:
 
@@ -172,7 +189,16 @@ What was tested, all on the host against the simulators in this repository:
 | PM bit at bit 4 instead of bit 5 | `set_datetime_bytes_12h`, `alarm_hour_in_12h_mode` and others |
 | Alarm 2 base address `0Ch` instead of `0Bh` | `alarm2_bytes_for_every_row_of_table_2` and others |
 | RS1 and RS2 swapped | `square_wave_and_32khz_control` |
-| Clearing a status flag writes the other flags back as read, not as 1 | `power_on_time_and_osf`, `alarm1_fires_and_drives_int` |
+| Clearing a status flag writes A1F and A2F back as read, not as 1 | `power_on_time_and_osf`, `alarm1_fires_and_drives_int`, `square_wave_and_32khz_control` |
+| Status writes always write OSF as 1 instead of as read | `alarm_flag_clear_writes_osf_as_read_and_never_clears_it`, `square_wave_and_32khz_control` |
+| Conversion start checks BSY only, not CONV | `conversion_refused_while_conv_set_before_bsy`, `temperature_conversion_and_quarter_degrees` |
+| `start_rtc` without clearing A1F before enabling the interrupt | `start_rtc_does_not_fire_on_a_stale_alarm_flag` |
+| `start_rtc` arms the alarm in 24-hour mode whatever the chip's mode | `start_rtc_arms_the_alarm_in_the_chip_hour_mode` |
+| ENC28J60 `send` without the TXRST pulse | `send_after_abort_survives_stalled_transmit_logic`, `hung_transmit_times_out_then_recovers` and two others |
+| ENC28J60 `send` does not clear TXRTS after the poll | `abort_with_stuck_txrts_is_reported_and_recovered`, `late_collision_retries_are_bounded` and one other |
+| ENC28J60 `send` without the late collision retry | `late_collision_is_retried`, `late_collision_retries_are_bounded` |
+| ENC28J60 ERXRDPT written as the even next pointer | `receive_survives_even_erxrdpt_corruption_fault`, `receive_one_packet_and_free_it` |
+| ENC28J60 receive header check replaced by `if false` | `corrupt_receive_header_is_reported` |
 | Temperature fraction taken from the wrong bits | `datasheet_temperature_example` and two others |
 | Control read-modify-write writes CONV back | `temperature_conversion_and_quarter_degrees` |
 | No leap years in the driver's date check | `leap_day_rollovers`, `rollovers_near_month_ends` |
@@ -214,26 +240,34 @@ What was not tested:
   written 0. The driver therefore writes OSF back as read and never writes it 1 unless it read
   1.
 - The ENC28J60 simulator does not model DMA, self-test, MII scan, power save, the receive filters
-  other than the CRC check, collisions or timing.
+  other than the CRC check, or timing. Collisions and the three errata faults happen only when a
+  test asks for them.
+- `Enc28j60::send` takes no delay, so its wait for the transmit to finish is bounded by a count
+  of register reads (`TX_POLL_LIMIT`, 100 000 reads of EIR), not by time. How long that is
+  depends on the SPI clock. The reset and PHY waits delay between polls and are bounded in time.
 - No `async` API.
 
 ## Building
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo +1.85 test --workspace --locked
 cargo build -p ds3231 --no-default-features --target thumbv7em-none-eabihf
-cargo build -p enc28j60 --no-default-features --features defmt --target thumbv7em-none-eabihf
+cargo build -p enc28j60 --no-default-features --features defmt --target thumbv6m-none-eabi
 ```
 
-`rust-toolchain.toml` selects stable with rustfmt, clippy and the Cortex-M4F target.
+`rust-toolchain.toml` selects stable with rustfmt, clippy and the Cortex-M4F target. CI pins
+1.99.1 for every job except the MSRV one, so a newer stable release with new lints does not fail
+the build; it is raised by hand.
 
-Status: every command above passed locally on 2026-12-01. `.github/workflows/ci.yml` runs the same
-steps plus both examples and all four no_std builds, with and without `defmt`, but it has not run
-on this branch. Simulator-tested only, never on hardware. See [docs/DESIGN.md](docs/DESIGN.md) for
-the plan and [AGENTS.md](AGENTS.md) for the working rules.
+Status: every command above, and every step in `.github/workflows/ci.yml` (all eight no_std
+builds, both examples and the MSRV build and test on 1.85), passed locally on 2026-12-01 with
+rustc 1.99.1 and 1.85.1. The workflow itself has not run on this branch. Simulator-tested only,
+never on hardware. See [docs/DESIGN.md](docs/DESIGN.md) for the original design record and
+[AGENTS.md](AGENTS.md) for the working rules.
 
 ---
 generated_by: Claude Opus 5.5 (claude-opus-5-5)
