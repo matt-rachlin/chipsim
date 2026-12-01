@@ -201,8 +201,12 @@ What was not tested:
   conversion, the aging offset's effect on frequency, the reset pin, or the INT/SQW pin on battery
   (except BBSQW for the square wave). Where it had to read the datasheet beyond what it states,
   the code says `UNVERIFIED against datasheet`. That covers pointers above `12h`, the leap-year
-  rule, alarm and clock hours in different modes, the user buffer on a repeated START, and a 0
-  written to CONV during a conversion.
+  rule, alarm and clock hours in different modes, the user buffer on a repeated START, a 0
+  written to CONV during a conversion, and a 1 written to OSF. The simulator treats OSF as
+  clear-only, like A1F and A2F: writing 0 clears it and writing 1 leaves it unchanged. Page 14
+  says the second half for A1F and A2F only; for OSF it says just that the bit stays 1 until
+  written 0. The driver therefore writes OSF back as read and never writes it 1 unless it read
+  1.
 - The ENC28J60 simulator does not model DMA, self-test, MII scan, power save, the receive filters
   other than the CRC check, collisions or timing.
 - No `async` API.

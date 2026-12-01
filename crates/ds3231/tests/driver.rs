@@ -381,7 +381,7 @@ fn alarm1_fires_and_drives_int() {
     assert!(rtc.i2c().interrupt_asserted());
     take(&mut rtc);
     rtc.clear_alarm1_flag().unwrap();
-    // Status 89h (OSF, EN32kHz, A1F): write OSF and A2F as 1 (unchanged), A1F as 0.
+    // Status 89h (OSF, EN32kHz, A1F): OSF written back as read, A2F as 1 (unchanged), A1F as 0.
     assert_eq!(take(&mut rtc), vec![wr(0x0F, &[0x89]), w(&[0x0F, 0x8A])]);
     assert!(!rtc.i2c().interrupt_asserted());
     assert!(rtc.has_been_stopped().unwrap());
@@ -432,15 +432,15 @@ fn temperature_conversion_and_quarter_degrees() {
     rtc.start_temperature_conversion().unwrap();
     assert_eq!(
         take(&mut rtc),
-        vec![wr(0x0F, &[0x88]), wr(0x0E, &[0x1C]), w(&[0x0E, 0x3C])]
+        vec![wr(0x0E, &[0x1C]), wr(0x0F, &[0x88]), w(&[0x0E, 0x3C])]
     );
     assert!(rtc.temperature_conversion_pending().unwrap());
     assert_eq!(
         rtc.start_temperature_conversion(),
         Err(Error::ConversionBusy)
     );
-    // The refused start sent only the status read.
-    assert_eq!(take(&mut rtc), vec![wr(0x0E, &[0x3C]), wr(0x0F, &[0x8C])]);
+    // The refused start sent only the control read: CONV was already set.
+    assert_eq!(take(&mut rtc), vec![wr(0x0E, &[0x3C]), wr(0x0E, &[0x3C])]);
     // Changing the control register mid-conversion must not ask for a second one.
     rtc.set_square_wave(Some(SquareWave::Hz1)).unwrap();
     rtc.i2c_mut().advance_ms(125);
@@ -491,11 +491,16 @@ fn square_wave_and_32khz_control() {
     assert!(rtc.i2c().output_32khz());
     take(&mut rtc);
     rtc.set_32khz_output(false).unwrap();
-    assert_eq!(take(&mut rtc), vec![w(&[0x0F, 0x83])]);
+    // OSF written back as read (1), A2F and A1F as 1, EN32kHz 0.
+    assert_eq!(take(&mut rtc), vec![wr(0x0F, &[0x88]), w(&[0x0F, 0x83])]);
     assert!(!rtc.i2c().output_32khz());
     // OSF survived the write.
     assert!(rtc.has_been_stopped().unwrap());
+    rtc.clear_has_been_stopped_flag().unwrap();
+    take(&mut rtc);
     rtc.set_32khz_output(true).unwrap();
+    // OSF read 0 is written 0, never 1.
+    assert_eq!(take(&mut rtc), vec![wr(0x0F, &[0x00]), w(&[0x0F, 0x0B])]);
     assert!(rtc.i2c().output_32khz());
 }
 
@@ -724,4 +729,49 @@ proptest! {
         rtc.set_aging_offset(v).unwrap();
         prop_assert_eq!(rtc.aging_offset().unwrap(), v);
     }
+}
+
+/// An alarm flag clear writes OSF back as read: 1 stays 1 and 0 is written 0. The datasheet
+/// says nothing about writing 1 to OSF ("Status Register (0Fh)", p. 14), so the driver never
+/// does unless it read 1.
+#[test]
+fn alarm_flag_clear_writes_osf_as_read_and_never_clears_it() {
+    for osf in [true, false] {
+        let mut rtc = rtc();
+        if !osf {
+            rtc.clear_has_been_stopped_flag().unwrap();
+        }
+        rtc.set_alarm1(&Alarm1::EverySecond, HourMode::H24).unwrap();
+        rtc.set_alarm2(&Alarm2::EveryMinute, HourMode::H24).unwrap();
+        rtc.i2c_mut().advance_secs(60);
+        take(&mut rtc);
+        rtc.clear_alarm1_flag().unwrap();
+        let osf_bit = if osf { 0x80 } else { 0x00 };
+        // Read OSF?, EN32kHz, A2F, A1F; write OSF as read, EN32kHz, A2F 1, A1F 0.
+        assert_eq!(
+            take(&mut rtc),
+            vec![wr(0x0F, &[osf_bit | 0x0B]), w(&[0x0F, osf_bit | 0x0A])]
+        );
+        rtc.clear_alarm2_flag().unwrap();
+        assert_eq!(rtc.has_been_stopped().unwrap(), osf);
+        assert!(!rtc.alarm1_matched().unwrap() && !rtc.alarm2_matched().unwrap());
+    }
+}
+
+/// A conversion is refused while CONV is set even if BSY is not yet set; the datasheet says
+/// BSY is unaffected for about 2 ms after CONV is written ("Control Register (0Eh)", p. 13).
+#[test]
+fn conversion_refused_while_conv_set_before_bsy() {
+    let mut rtc = rtc();
+    rtc.start_temperature_conversion().unwrap();
+    // The simulator sets BSY at once; clear it to stand for the 2 ms window.
+    let status = rtc.i2c().register(0x0F);
+    rtc.i2c_mut().poke(0x0F, status & !0x04);
+    take(&mut rtc);
+    assert_eq!(
+        rtc.start_temperature_conversion(),
+        Err(Error::ConversionBusy)
+    );
+    assert_eq!(take(&mut rtc), vec![wr(0x0E, &[0x3C])]);
+    assert!(rtc.i2c().errors().is_empty());
 }

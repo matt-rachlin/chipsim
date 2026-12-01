@@ -16,7 +16,9 @@
 //!   once-per-second update, and the INT/SQW pin as INTCN, A1IE and A2IE select ("Alarms",
 //!   "Control Register (0Eh)");
 //! - the oscillator stop flag: set at power-on, when the test stops the oscillator, and when
-//!   EOSC is set while on battery ("Status Register (0Fh)");
+//!   EOSC is set while on battery ("Status Register (0Fh)"); the host clears it by writing 0,
+//!   and a written 1 leaves it unchanged, as for A1F and A2F (that last part is
+//!   UNVERIFIED against datasheet: page 14 states it for A1F and A2F only);
 //! - temperature conversions: automatic every 64 s and user-started with CONV, which keeps CONV
 //!   and BSY set for the conversion time ("Control Register (0Eh)", "Temperature Registers").
 //!
@@ -456,7 +458,9 @@ impl Ds3231Sim {
             });
         }
         let old = regs.r[usize::from(p)];
-        // Clear-only bits: writing 0 clears, writing 1 keeps the old value.
+        // Clear-only bits: writing 0 clears, writing 1 keeps the old value. For OSF the second
+        // half is an assumption (UNVERIFIED against datasheet): page 14 says it only for A2F
+        // and A1F.
         let keep = reg.clear_only | reg.read_only_bits;
         let new = (value & !keep) | (old & value & reg.clear_only) | (old & reg.read_only_bits);
         regs.r[usize::from(p)] = new;

@@ -101,7 +101,9 @@ pub struct Reg {
     /// Bits shown as `0` in Figure 1. They read 0; writing 1 is refused.
     pub zero: u8,
     /// Bits the host can only clear: writing 0 clears, writing 1 leaves them unchanged
-    /// (OSF, A2F, A1F).
+    /// (OSF, A2F, A1F). The datasheet says this of A2F and A1F ("Status Register (0Fh)",
+    /// p. 14). For OSF it says only that the bit stays 1 until written 0; that a written 1
+    /// leaves OSF unchanged is the simulator's assumption (UNVERIFIED against datasheet).
     pub clear_only: u8,
     /// Bits the host cannot write at all (BSY). Writing 1 is refused.
     pub read_only_bits: u8,
@@ -144,7 +146,8 @@ pub const REGS: [Reg; REG_COUNT] = [
     rw("A2_DAY_DATE", 0x00, 0x00),
     // POR 0001 1100: RS2, RS1 and INTCN set.
     rw("CONTROL", 0x00, 0x1C),
-    // POR 1000 1xxx: OSF and EN32kHz set; the simulator starts BSY, A2F and A1F at 0.
+    // POR 1000 1xxx: OSF and EN32kHz set; the simulator starts BSY, A2F and A1F at 0. OSF is
+    // treated as clear-only like A2F and A1F (UNVERIFIED against datasheet, see `clear_only`).
     Reg {
         name: "STATUS",
         zero: 0x70,

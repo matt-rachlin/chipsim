@@ -148,7 +148,8 @@ fn illegal_writes_are_refused() {
 #[test]
 fn status_flags_clear_only() {
     let mut sim = Ds3231Sim::new();
-    // Writing 1 to OSF leaves it set; writing 0 clears it. EN32kHz is ordinary read/write.
+    // Writing 1 to OSF leaves it set (the simulator's assumption, UNVERIFIED against
+    // datasheet); writing 0 clears it. EN32kHz is ordinary read/write.
     write(&mut sim, &[0x0F, 0x80]).unwrap();
     assert_eq!(sim.register(0x0F), 0x80);
     write(&mut sim, &[0x0F, 0x08]).unwrap();

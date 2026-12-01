@@ -103,7 +103,8 @@ pub enum Error<E> {
         /// Value read.
         value: u8,
     },
-    /// BSY is set, so a conversion cannot be started ("Control Register (0Eh)", bit 5).
+    /// CONV or BSY is set, so a conversion cannot be started ("Control Register (0Eh)",
+    /// bit 5).
     ConversionBusy,
 }
 
@@ -816,14 +817,26 @@ impl<I2C: I2c> Ds3231<I2C> {
         Ok(Status(self.read_register(STATUS)?))
     }
 
-    /// Write the status register so that the flags in `clear` become 0 and the other
-    /// clear-only flags (OSF, A2F, A1F) are written as 1, which leaves them unchanged. A flag
-    /// that sets between the read and the write is therefore not lost. BSY is read-only and is
-    /// written as 0; EN32kHz is written back as read.
+    /// Write the status register so that the flags in `clear` become 0 and nothing else
+    /// changes ("Status Register (0Fh)", p. 14):
+    ///
+    /// - A1F and A2F not in `clear` are written as 1. The datasheet says a 1 written to either
+    ///   leaves it unchanged, so an alarm that fires between the read and the write is not lost.
+    /// - OSF not in `clear` is written back as read. The datasheet says only that OSF stays 1
+    ///   until written 0; it does not say what writing 1 does, so the driver never writes a 1
+    ///   to OSF that it did not read. If the oscillator stops between the read and the write
+    ///   while OSF read 0, that new OSF is cleared; the two transactions cannot avoid this.
+    /// - EN32kHz is written back as read; BSY is read-only and is written as 0.
     fn clear_status_flags(&mut self, clear: u8) -> Res<(), I2C> {
         let s = self.read_register(STATUS)?;
-        let flags = STATUS_OSF | STATUS_A2F | STATUS_A1F;
-        self.write_register(STATUS, (s & STATUS_EN32KHZ) | (flags & !clear))
+        self.write_status(s, clear)
+    }
+
+    /// Write `read` back with the flags in `clear` cleared, following
+    /// [`clear_status_flags`](Self::clear_status_flags).
+    fn write_status(&mut self, read: u8, clear: u8) -> Res<(), I2C> {
+        let keep = (read & (STATUS_OSF | STATUS_EN32KHZ)) | STATUS_A2F | STATUS_A1F;
+        self.write_register(STATUS, keep & !clear)
     }
 
     /// True if OSF is set: the oscillator stopped at some point and the time may be wrong
@@ -837,12 +850,18 @@ impl<I2C: I2c> Ds3231<I2C> {
         self.clear_status_flags(STATUS_OSF)
     }
 
-    /// Enable or disable the 32.768 kHz output on the 32kHz pin (EN32kHz).
+    /// Enable or disable the 32.768 kHz output on the 32kHz pin (EN32kHz). Reads the status
+    /// register first and writes it back clearing no flag: OSF as read (the datasheet does not
+    /// say what writing 1 to OSF does), A2F and A1F as 1 (which leaves them unchanged, p. 14),
+    /// BSY as 0.
     pub fn set_32khz_output(&mut self, enable: bool) -> Res<(), I2C> {
-        let flags = STATUS_OSF | STATUS_A2F | STATUS_A1F;
-        let en = if enable { STATUS_EN32KHZ } else { 0 };
-        // Writing 1 to the clear-only flags leaves them unchanged.
-        self.write_register(STATUS, flags | en)
+        let s = self.read_register(STATUS)?;
+        let s = if enable {
+            s | STATUS_EN32KHZ
+        } else {
+            s & !STATUS_EN32KHZ
+        };
+        self.write_status(s, 0)
     }
 
     /// Output a square wave on INT/SQW (`Some`, INTCN = 0) or switch INT/SQW to alarm
@@ -887,13 +906,15 @@ impl<I2C: I2c> Ds3231<I2C> {
     }
 
     /// Start a temperature conversion by setting CONV. Fails with [`Error::ConversionBusy`] if
-    /// BSY is set, as the datasheet asks the host to check first. Poll
+    /// CONV is already set (a user conversion is running; the datasheet says BSY may not show
+    /// it for about 2 ms) or if BSY is set, as the datasheet asks the host to check first
+    /// ("Control Register (0Eh)", p. 13). Poll
     /// [`temperature_conversion_pending`](Self::temperature_conversion_pending) for the end.
     pub fn start_temperature_conversion(&mut self) -> Res<(), I2C> {
-        if self.status()?.busy() {
+        let c = self.read_register(CONTROL)?;
+        if c & CONTROL_CONV != 0 || self.status()?.busy() {
             return Err(Error::ConversionBusy);
         }
-        let c = self.read_register(CONTROL)?;
         self.write_register(CONTROL, c | CONTROL_CONV)
     }
 
@@ -907,8 +928,11 @@ impl<I2C: I2c> Ds3231<I2C> {
         Ok(self.read_register(AGING_OFFSET)? as i8)
     }
 
-    /// Write the aging offset. Positive values slow the oscillator. The new value takes effect
-    /// at the next conversion.
+    /// Write the aging offset ("Aging Offset (10h)", p. 14). Positive values add capacitance
+    /// and slow the oscillator; negative values speed it up. The chip applies the register
+    /// during a user conversion, or during an automatic conversion when the temperature has
+    /// changed since the previous one. To apply it at once, call
+    /// [`start_temperature_conversion`](Self::start_temperature_conversion) afterwards.
     pub fn set_aging_offset(&mut self, offset: i8) -> Res<(), I2C> {
         self.write_register(AGING_OFFSET, offset as u8)
     }
