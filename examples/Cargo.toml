@@ -1,0 +1,17 @@
+[package]
+name = "chipsim-examples"
+description = "Host examples that run each chipsim driver against its simulator"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+enc28j60.workspace = true
+enc28j60-sim.workspace = true
+ds3231.workspace = true
+ds3231-sim.workspace = true
+
+[lints]
+workspace = true
