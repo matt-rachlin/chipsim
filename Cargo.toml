@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+embedded-hal = "1.0.0"
+defmt = "1"
+proptest = "1"
+enc28j60 = { path = "crates/enc28j60" }
+enc28j60-sim = { path = "crates/enc28j60-sim" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
