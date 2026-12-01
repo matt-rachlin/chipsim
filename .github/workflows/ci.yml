@@ -4,34 +4,64 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   RUSTDOCFLAGS: -D warnings
+  # One fixed release for fmt, clippy, tests, docs and the Cortex-M builds. rust-toolchain.toml
+  # floats on stable for local work; pinning here means a new stable release with new lints
+  # cannot fail CI under -D warnings. Raise it by hand, in its own commit.
+  RUST_PINNED: "1.99.1"
+  # Minimum supported Rust version, as `rust-version` in Cargo.toml.
+  RUST_MSRV: "1.85"
 
 jobs:
   host:
-    name: fmt, clippy, test, doc
+    name: fmt, clippy, test, doc, examples (pinned toolchain)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # rust-toolchain.toml selects the stable channel, rustfmt, clippy and the Cortex-M4F target.
-      - run: rustup show
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo doc --workspace --no-deps
-      - run: cargo run -p chipsim-examples --bin enc28j60_send_reinject
-      - run: cargo run -p chipsim-examples --bin ds3231_clock
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$RUST_PINNED" --profile minimal --component rustfmt --component clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +"$RUST_PINNED" fmt --all --check
+      - run: cargo +"$RUST_PINNED" clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo +"$RUST_PINNED" test --workspace --locked
+      - run: cargo +"$RUST_PINNED" doc --workspace --no-deps --locked
+      - run: cargo +"$RUST_PINNED" run --locked -p chipsim-examples --bin enc28j60_send_reinject
+      - run: cargo +"$RUST_PINNED" run --locked -p chipsim-examples --bin ds3231_clock
+
+  msrv:
+    name: build and test on the MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the MSRV toolchain
+        run: rustup toolchain install "$RUST_MSRV" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +"$RUST_MSRV" build --workspace --all-targets --locked
+      - run: cargo +"$RUST_MSRV" test --workspace --locked
 
   no_std:
-    name: no_std build (thumbv7em-none-eabihf)
+    name: no_std builds (thumbv7em-none-eabihf, thumbv6m-none-eabi)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup show
+      - name: Install the pinned toolchain with both Cortex-M targets
+        run: >-
+          rustup toolchain install "$RUST_PINNED" --profile minimal
+          --target thumbv7em-none-eabihf --target thumbv6m-none-eabi
+      - uses: Swatinem/rust-cache@v2
       # Driver crates only; the simulators need std. Add each new driver crate here.
-      - run: cargo build -p enc28j60 --no-default-features --target thumbv7em-none-eabihf
-      - run: cargo build -p enc28j60 --no-default-features --features defmt --target thumbv7em-none-eabihf
-      - run: cargo build -p ds3231 --no-default-features --target thumbv7em-none-eabihf
-      - run: cargo build -p ds3231 --no-default-features --features defmt --target thumbv7em-none-eabihf
+      - run: cargo +"$RUST_PINNED" build --locked -p enc28j60 --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo +"$RUST_PINNED" build --locked -p enc28j60 --no-default-features --features defmt --target thumbv7em-none-eabihf
+      - run: cargo +"$RUST_PINNED" build --locked -p ds3231 --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo +"$RUST_PINNED" build --locked -p ds3231 --no-default-features --features defmt --target thumbv7em-none-eabihf
+      # Cortex-M0/M0+ has no atomic compare-and-swap; this checks the drivers do not need it.
+      - run: cargo +"$RUST_PINNED" build --locked -p enc28j60 --no-default-features --target thumbv6m-none-eabi
+      - run: cargo +"$RUST_PINNED" build --locked -p enc28j60 --no-default-features --features defmt --target thumbv6m-none-eabi
+      - run: cargo +"$RUST_PINNED" build --locked -p ds3231 --no-default-features --target thumbv6m-none-eabi
+      - run: cargo +"$RUST_PINNED" build --locked -p ds3231 --no-default-features --features defmt --target thumbv6m-none-eabi
