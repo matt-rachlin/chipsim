@@ -7,7 +7,7 @@ use enc28j60::regs::{self, bits::*};
 use enc28j60::{
     Config, Enc28j60, Error, Interrupts, MAX_FRAME_LEN, RX_END, RX_START, TX_START, Wait,
 };
-use enc28j60_sim::{CountingDelay, Enc28j60Sim, Inject, NoopDelay, SimConfig, SimError};
+use enc28j60_sim::{CountingDelay, Enc28j60Sim, Errata, Inject, NoopDelay, SimConfig, SimError};
 use proptest::prelude::*;
 
 /// Fictional, locally administered MAC address.
@@ -517,5 +517,164 @@ proptest! {
         }
         prop_assert_eq!(eth.receive(&mut buf).unwrap(), None);
         prop_assert!(eth.spi().errors().is_empty());
+    }
+}
+
+fn ready_with_errata(errata: Errata) -> Enc28j60<Enc28j60Sim> {
+    let mut eth = Enc28j60::new(Enc28j60Sim::with_config(SimConfig {
+        errata,
+        ..SimConfig::default()
+    }));
+    eth.init(&mut NoopDelay, &Config::new(MAC)).unwrap();
+    eth.spi_mut().take_transactions();
+    eth
+}
+
+fn econ1(eth: &Enc28j60<Enc28j60Sim>) -> u8 {
+    eth.spi().register(0, 0x1F)
+}
+
+/// Errata issue 12: with the transmit logic stalled after an abort, the next send must still go
+/// out. Leaving out the TXRST pulse before TXRTS makes the second send time out.
+#[test]
+fn send_after_abort_survives_stalled_transmit_logic() {
+    let mut eth = ready_with_errata(Errata {
+        tx_stall_after_abort: true,
+        ..Errata::default()
+    });
+    eth.spi_mut().fail_next_transmit();
+    assert!(matches!(
+        eth.send(&frame(60)),
+        Err(Error::TransmitAborted(_))
+    ));
+    assert!(eth.spi().transmit_stalled());
+    assert!(eth.send(&frame(60)).unwrap().done());
+    assert_eq!(eth.spi_mut().take_transmitted().len(), 1);
+    assert!(eth.spi().errors().is_empty());
+}
+
+/// Errata issue 13: an abort that leaves TXRTS set with TXIF clear. The driver must see
+/// TXERIF, clear TXRTS itself and report the abort; the next send must succeed. Polling
+/// TXRTS, or waiting for it to clear before the reset, wedges both sends.
+#[test]
+fn abort_with_stuck_txrts_is_reported_and_recovered() {
+    let mut eth = ready_with_errata(Errata {
+        abort_leaves_txrts_set: true,
+        ..Errata::default()
+    });
+    eth.spi_mut().fail_next_transmit();
+    match eth.send(&frame(60)) {
+        Err(Error::TransmitAborted(tsv)) => assert!(!tsv.done()),
+        other => panic!("expected abort, got {other:?}"),
+    }
+    assert_eq!(econ1(&eth) & ECON1_TXRTS, 0, "driver cleared TXRTS");
+    assert!(eth.send(&frame(60)).unwrap().done());
+    assert_eq!(eth.spi_mut().take_transmitted().len(), 1);
+}
+
+/// A transmit request that never completes times out, the driver clears TXRTS, and the next
+/// send recovers through the TXRST pulse.
+#[test]
+fn hung_transmit_times_out_then_recovers() {
+    let mut eth = ready(Config::new(MAC));
+    eth.spi_mut().stall_next_transmit();
+    assert_eq!(
+        eth.send(&frame(60)),
+        Err(Error::Timeout(Wait::TransmitDone))
+    );
+    assert_eq!(econ1(&eth) & ECON1_TXRTS, 0, "driver cleared TXRTS");
+    assert!(eth.send(&frame(60)).unwrap().done());
+    assert_eq!(eth.spi_mut().take_transmitted().len(), 1);
+}
+
+/// Errata issue 13, Example 1: a late collision is retried after a transmit reset.
+#[test]
+fn late_collision_is_retried() {
+    let mut eth = ready_with_errata(Errata {
+        tx_stall_after_abort: true,
+        abort_leaves_txrts_set: true,
+        ..Errata::default()
+    });
+    eth.spi_mut().late_collisions(3);
+    let tsv = eth.send(&frame(60)).unwrap();
+    assert!(tsv.done());
+    assert!(!tsv.late_collision());
+    assert_eq!(eth.spi().transmit_attempts(), 4);
+    assert_eq!(eth.spi_mut().take_transmitted().len(), 1);
+    assert_eq!(eth.spi().register(0, 0x1D) & ESTAT_TXABRT, 0);
+}
+
+/// Example 1 retries at most 16 times after the first attempt, then gives up.
+#[test]
+fn late_collision_retries_are_bounded() {
+    let mut eth = ready_with_errata(Errata {
+        abort_leaves_txrts_set: true,
+        ..Errata::default()
+    });
+    eth.spi_mut().late_collisions(1000);
+    match eth.send(&frame(60)) {
+        Err(Error::TransmitAborted(tsv)) => assert!(tsv.late_collision()),
+        other => panic!("expected abort, got {other:?}"),
+    }
+    assert_eq!(eth.spi().transmit_attempts(), 1 + 16);
+    assert!(eth.spi().transmitted().is_empty());
+    assert_eq!(econ1(&eth) & ECON1_TXRTS, 0);
+}
+
+/// An abort without a late collision is not retried.
+#[test]
+fn other_aborts_are_not_retried() {
+    let mut eth = ready(Config::new(MAC));
+    eth.spi_mut().fail_next_transmit();
+    assert!(matches!(
+        eth.send(&frame(60)),
+        Err(Error::TransmitAborted(_))
+    ));
+    assert_eq!(eth.spi().transmit_attempts(), 1);
+}
+
+/// Errata issue 14: with the corruption modelled, frames through the FIFO, including the
+/// wrap back to ERXST, come back intact only if the driver writes odd ERXRDPT values.
+#[test]
+fn receive_survives_even_erxrdpt_corruption_fault() {
+    let mut eth = ready_with_errata(Errata {
+        even_erxrdpt_corrupts: true,
+        ..Errata::default()
+    });
+    let mut buf = vec![0u8; MAX_FRAME_LEN];
+    for round in 0..12u8 {
+        let sent: Vec<Vec<u8>> = (0..3)
+            .map(|i| {
+                let mut f = frame(300 + usize::from(round) * 7 + i * 2);
+                f[20] = round;
+                f
+            })
+            .collect();
+        for f in &sent {
+            assert_eq!(eth.spi_mut().inject_frame(f), Inject::Accepted);
+        }
+        for f in &sent {
+            let got = eth.receive(&mut buf).unwrap().unwrap();
+            assert_eq!(&buf[..got.len], &f[..]);
+            assert!(got.status.received_ok());
+        }
+    }
+    assert!(eth.spi().errors().is_empty());
+}
+
+/// A next packet pointer that is odd or past ERXND is reported, not followed.
+#[test]
+fn corrupt_receive_header_is_reported() {
+    for bad in [0x0065u16, RX_END + 1, 0x1FFE] {
+        let mut eth = ready(Config::new(MAC));
+        assert_eq!(eth.spi_mut().inject_frame(&frame(100)), Inject::Accepted);
+        // The header of the first packet sits at RX_START.
+        let at = usize::from(RX_START);
+        eth.spi_mut().buffer_mut()[at..at + 2].copy_from_slice(&bad.to_le_bytes());
+        let mut buf = [0u8; 1518];
+        assert_eq!(
+            eth.receive(&mut buf),
+            Err(Error::CorruptReceiveHeader { next_packet: bad })
+        );
     }
 }

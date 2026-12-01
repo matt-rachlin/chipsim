@@ -64,8 +64,17 @@ pub const MAX_FRAME_LEN_WITH_CRC: u16 = 1518;
 const CRC_LEN: usize = 4;
 const TSV_LEN: usize = 7;
 const RX_HEADER_LEN: usize = 6;
-const TX_POLL_LIMIT: u32 = 100_000;
+/// Reads of EIR while waiting for TXIF or TXERIF after a transmit request. [`Enc28j60::send`]
+/// takes no delay, so this bound counts SPI reads, not time: each read is one RCR frame of two
+/// bytes, so the wait lasts at least 100 000 x 16 SPI clocks (about 0.2 s at 8 MHz) plus the
+/// host's per-transaction overhead.
+pub const TX_POLL_LIMIT: u32 = 100_000;
+/// Late collision retries after the first attempt, the bound in errata issue 13 Example 1
+/// (DS80349C), "for retrycount = 0 to 15".
+pub const LATE_COLLISION_RETRIES: u32 = 16;
+/// ESTAT polls after a reset, each followed by a 10 us delay: at least 10 ms in all.
 const CLKRDY_POLL_LIMIT: u32 = 1_000;
+/// MISTAT polls during a PHY access, each followed by a 1 us delay: at least 1 ms in all.
 const MII_POLL_LIMIT: u32 = 1_000;
 
 /// What the driver was waiting for when it gave up.
@@ -76,7 +85,7 @@ pub enum Wait {
     ClockReady,
     /// MISTAT.BUSY during a PHY access (section 3.3).
     MiiBusy,
-    /// ECON1.TXRTS to clear after a transmit request (section 7.1).
+    /// EIR.TXIF or EIR.TXERIF after a transmit request (section 7.1, errata issue 13).
     TransmitDone,
 }
 
@@ -87,7 +96,9 @@ pub enum Error<E> {
     /// The SPI bus returned an error. With the simulator this carries the simulator's
     /// rejection of an illegal operation.
     Spi(E),
-    /// A status bit did not change within the poll limit.
+    /// A status bit did not change within the poll limit. For [`Wait::ClockReady`] and
+    /// [`Wait::MiiBusy`] the limit is a time (the driver delays between polls); for
+    /// [`Wait::TransmitDone`] it is [`TX_POLL_LIMIT`] register reads.
     Timeout(Wait),
     /// A frame to send was empty or longer than [`MAX_FRAME_LEN`].
     InvalidFrameLength(usize),
@@ -160,6 +171,12 @@ pub struct Interrupts(pub u8);
 
 impl Interrupts {
     /// Receive packet pending (PKTIF). Cleared by decrementing EPKTCNT to zero.
+    ///
+    /// Do not trust this flag to tell whether a packet is waiting: errata issue 6 (DS80349C,
+    /// "Receive Packet Pending Interrupt Flag (PKTIF) unreliable") says it does not reliably
+    /// report pending packets. Read EPKTCNT with [`Enc28j60::pending_packets`] instead, as
+    /// [`Enc28j60::receive`] does. The errata notes that the INT pin still works when the
+    /// interrupt is enabled.
     pub const PACKET: Self = Self(INT_PKT);
     /// DMA done (DMAIF).
     pub const DMA: Self = Self(INT_DMA);
@@ -640,13 +657,37 @@ impl<SPI: SpiDevice> Enc28j60<SPI> {
 
     // ---- transmit (section 7.1) ----
 
-    fn wait_tx_idle(&mut self) -> Res<(), SPI> {
+    /// One transmit attempt of the frame already in the buffer, as errata issue 13 Example 1
+    /// (DS80349C) writes it: reset the transmit logic, clear TXIF and TXERIF, set TXRTS, poll
+    /// until TXIF or TXERIF sets, then clear TXRTS whatever happened. Returns EIR as last read
+    /// and the transmit status vector.
+    fn transmit_attempt(&mut self, end: u16) -> Res<(u8, TxStatus), SPI> {
+        // Errata issue 12: reset the transmit logic before every request, then clear the flags,
+        // since clearing TXRST may itself set TXERIF. Section 11.3: TXRST also clears a TXRTS
+        // left set by an earlier stalled attempt.
+        self.bit_set(regs::ECON1, ECON1_TXRST)?;
+        self.bit_clear(regs::ECON1, ECON1_TXRST)?;
+        self.bit_clear(regs::EIR, INT_TX | INT_TXER)?;
+        self.bit_set(regs::ECON1, ECON1_TXRTS)?;
+
+        let mut eir = 0;
+        let mut finished = false;
         for _ in 0..TX_POLL_LIMIT {
-            if self.read_reg(regs::ECON1)? & ECON1_TXRTS == 0 {
-                return Ok(());
+            eir = self.read_reg(regs::EIR)?;
+            if eir & (INT_TX | INT_TXER) != 0 {
+                finished = true;
+                break;
             }
         }
-        Err(Error::Timeout(Wait::TransmitDone))
+        // Errata issue 13: TXRTS can stay set after an abort; clear it in every case so the
+        // transmit state machine is left idle.
+        self.bit_clear(regs::ECON1, ECON1_TXRTS)?;
+        if !finished {
+            return Err(Error::Timeout(Wait::TransmitDone));
+        }
+        let mut tsv = [0u8; TSV_LEN];
+        self.read_buffer(end + 1, &mut tsv)?;
+        Ok((eir, TxStatus(tsv)))
     }
 
     /// Send one Ethernet frame and wait for the chip to finish it.
@@ -654,19 +695,21 @@ impl<SPI: SpiDevice> Enc28j60<SPI> {
     /// `frame` starts at the destination address and ends with the payload; the MAC pads short
     /// frames to 60 bytes and appends the CRC (MACON3 as set by [`init`](Self::init)).
     ///
-    /// Sequence (section 7.1): reset the transmit logic (work around for errata issue 12,
-    /// DS80349C, "Transmit abort may stall transmit logic"), then clear EIR.TXIF and TXERIF
-    /// after the reset as that issue asks, write the per-packet control
-    /// byte and the frame at [`TX_START`], set ETXST and ETXND, set ECON1.TXRTS, poll until it
-    /// clears, check ESTAT.TXABRT and read the transmit status vector from ETXND + 1.
+    /// Sequence: write the per-packet control byte and the frame at [`TX_START`] and set ETXST
+    /// and ETXND (section 7.1). Then follow errata issue 13 Example 1 (DS80349C): set and
+    /// clear ECON1.TXRST (the issue 12 work around), clear EIR.TXIF and TXERIF, set
+    /// ECON1.TXRTS, poll EIR until TXIF or TXERIF sets, clear TXRTS, and read the transmit
+    /// status vector from ETXND + 1. If TXERIF is set and the vector reports a late collision,
+    /// repeat from the reset, at most [`LATE_COLLISION_RETRIES`] times. Finally check
+    /// ESTAT.TXABRT (section 7.1).
+    ///
+    /// The wait for TXIF or TXERIF is bounded by [`TX_POLL_LIMIT`] reads of EIR, not by time.
+    /// On a timeout TXRTS has been cleared, and the next call starts with a transmit reset, so
+    /// a stalled transmit does not wedge later sends.
     pub fn send(&mut self, frame: &[u8]) -> Res<TxStatus, SPI> {
         if frame.is_empty() || frame.len() > MAX_FRAME_LEN {
             return Err(Error::InvalidFrameLength(frame.len()));
         }
-        self.wait_tx_idle()?;
-        self.bit_set(regs::ECON1, ECON1_TXRST)?;
-        self.bit_clear(regs::ECON1, ECON1_TXRST)?;
-        self.bit_clear(regs::EIR, INT_TX | INT_TXER)?;
 
         // Control byte 00h: use the MACON3 settings (Figure 7-1).
         self.write_reg16(regs::EWRPTL, TX_START)?;
@@ -681,14 +724,20 @@ impl<SPI: SpiDevice> Enc28j60<SPI> {
         let end = TX_START + frame.len() as u16;
         self.write_reg16(regs::ETXSTL, TX_START)?;
         self.write_reg16(regs::ETXNDL, end)?;
-        self.bit_set(regs::ECON1, ECON1_TXRTS)?;
-        self.wait_tx_idle()?;
 
-        let mut tsv = [0u8; TSV_LEN];
-        self.read_buffer(end + 1, &mut tsv)?;
-        let status = TxStatus(tsv);
+        let (mut eir, mut status) = self.transmit_attempt(end)?;
+        for _ in 0..LATE_COLLISION_RETRIES {
+            if eir & INT_TXER == 0 || !status.late_collision() {
+                break;
+            }
+            // Clear the abort flags of the collided attempt so they describe the retry only
+            // (section 12.1.3).
+            self.bit_clear(regs::ESTAT, ESTAT_TXABRT | ESTAT_LATECOL)?;
+            (eir, status) = self.transmit_attempt(end)?;
+        }
+
         if self.read_reg(regs::ESTAT)? & ESTAT_TXABRT != 0 {
-            self.bit_clear(regs::ESTAT, ESTAT_TXABRT)?;
+            self.bit_clear(regs::ESTAT, ESTAT_TXABRT | ESTAT_LATECOL)?;
             return Err(Error::TransmitAborted(status));
         }
         Ok(status)
@@ -746,6 +795,10 @@ impl<SPI: SpiDevice> Enc28j60<SPI> {
     }
 
     /// Read the interrupt flags (EIR, Register 12-3).
+    ///
+    /// The [`Interrupts::PACKET`] bit in the result is unreliable on every silicon revision
+    /// (errata issue 6, DS80349C); use [`pending_packets`](Self::pending_packets) to decide
+    /// whether a packet is waiting.
     pub fn interrupt_flags(&mut self) -> Res<Interrupts, SPI> {
         Ok(Interrupts(self.read_reg(regs::EIR)? & 0x7B))
     }

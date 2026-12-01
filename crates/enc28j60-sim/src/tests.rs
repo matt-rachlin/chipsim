@@ -290,6 +290,94 @@ fn inject_rejected_when_receive_disabled() {
     assert_eq!(sim.inject_frame(&[0u8; 60]), Inject::ReceiveDisabled);
 }
 
+fn with_errata(errata: Errata) -> Enc28j60Sim {
+    Enc28j60Sim::with_config(SimConfig {
+        errata,
+        ..SimConfig::default()
+    })
+}
+
+/// ETXST = 0000h, ETXND = 003Ch: below the reset receive buffer (05FAh to 1FFFh).
+fn set_tx_range(sim: &mut Enc28j60Sim) {
+    for (addr, v) in [(0x04, 0x00), (0x05, 0x00), (0x06, 0x3C), (0x07, 0x00)] {
+        write(sim, &[0x40 | addr, v]).unwrap();
+    }
+}
+
+#[test]
+fn errata_12_stall_after_abort_until_txrst() {
+    let mut sim = with_errata(Errata {
+        tx_stall_after_abort: true,
+        ..Errata::default()
+    });
+    set_tx_range(&mut sim);
+    sim.fail_next_transmit();
+    write(&mut sim, &[0x9F, 0x08]).unwrap(); // BFS ECON1 TXRTS: aborts
+    assert_eq!(sim.register(0, 0x1F) & 0x08, 0);
+    assert!(sim.transmit_stalled());
+    write(&mut sim, &[0xBC, 0x0A]).unwrap(); // BFC EIR TXIF TXERIF
+    write(&mut sim, &[0x9F, 0x08]).unwrap(); // stalls
+    assert_eq!(sim.register(0, 0x1F) & 0x08, 0x08, "TXRTS stays set");
+    assert_eq!(sim.register(0, 0x1C) & 0x0A, 0, "no TXIF, no TXERIF");
+    write(&mut sim, &[0x9F, 0x80]).unwrap(); // BFS ECON1 TXRST
+    assert_eq!(sim.register(0, 0x1F) & 0x08, 0, "TXRST clears TXRTS");
+    assert!(!sim.transmit_stalled());
+    write(&mut sim, &[0xBF, 0x80]).unwrap();
+    write(&mut sim, &[0x9F, 0x08]).unwrap();
+    assert_eq!(sim.transmitted().len(), 1);
+    assert_eq!(sim.transmit_attempts(), 3);
+}
+
+#[test]
+fn errata_13_abort_leaves_txrts_set() {
+    let mut sim = with_errata(Errata {
+        abort_leaves_txrts_set: true,
+        ..Errata::default()
+    });
+    set_tx_range(&mut sim);
+    sim.late_collisions(1);
+    write(&mut sim, &[0x9F, 0x08]).unwrap();
+    assert_eq!(sim.register(0, 0x1F) & 0x08, 0x08, "TXRTS stays set");
+    assert_eq!(sim.register(0, 0x1C) & 0x0A, 0x02, "TXERIF without TXIF");
+    assert_eq!(sim.register(0, 0x1D) & 0x02, 0x02, "TXABRT");
+    // Status vector at ETXND + 1: bit 29 (late collision) set, bit 23 (done) clear.
+    let tsv = &sim.buffer()[0x3D..0x44];
+    assert_eq!(tsv[3] & 0x20, 0x20);
+    assert_eq!(tsv[2] & 0x80, 0);
+}
+
+#[test]
+fn errata_14_even_erxrdpt_corrupts_next_header_only_with_fault() {
+    for (fault, rdpt, corrupt) in [
+        (true, 0x1FFEu16, true),
+        (true, 0x1FFF, false),
+        (false, 0x1FFE, false),
+    ] {
+        let mut sim = with_errata(Errata {
+            even_erxrdpt_corrupts: fault,
+            ..Errata::default()
+        });
+        select_bank(&mut sim, 2);
+        write(&mut sim, &[0x40, 0x01]).unwrap(); // MACON1.MARXEN
+        select_bank(&mut sim, 0);
+        let [lo, hi] = rdpt.to_le_bytes();
+        write(&mut sim, &[0x4C, lo]).unwrap(); // ERXRDPTL
+        write(&mut sim, &[0x4D, hi]).unwrap(); // ERXRDPTH
+        write(&mut sim, &[0x9F, 0x04]).unwrap(); // BFS ECON1 RXEN
+        assert_eq!(sim.inject_frame(&[0x02; 60]), Inject::Accepted);
+        // Header at ERXST (05FAh); the true next pointer is ERXWRPT.
+        let next = u16::from_le_bytes([sim.buffer()[0x05FA], sim.buffer()[0x05FB]]);
+        let wrpt = u16::from_le_bytes([sim.register(0, 0x0E), sim.register(0, 0x0F)]);
+        assert_eq!(next != wrpt, corrupt, "fault {fault}, ERXRDPT {rdpt:#06x}");
+        // Only the next packet is hit.
+        assert_eq!(sim.inject_frame(&[0x02; 60]), Inject::Accepted);
+        let second = usize::from(wrpt);
+        let next2 = u16::from_le_bytes([sim.buffer()[second], sim.buffer()[second + 1]]);
+        let wrpt2 = u16::from_le_bytes([sim.register(0, 0x0E), sim.register(0, 0x0F)]);
+        assert_eq!(next2, wrpt2);
+    }
+}
+
 proptest! {
     /// Whatever goes in through WBM comes back out through RBM, at any start address,
     /// outside the receive buffer.

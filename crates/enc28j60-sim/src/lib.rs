@@ -21,8 +21,17 @@
 //! that type for the list. Every transaction is recorded with its MOSI and MISO bytes so tests
 //! can assert on the exact bus traffic.
 //!
+//! Three silicon errata (DS80349C) can be switched on as faults through [`Errata`] in
+//! [`SimConfig`], so a driver that leaves out the work around fails a behaviour test: issue 12
+//! (a transmit abort stalls the transmit logic until ECON1.TXRST is pulsed), issue 13 (a late
+//! collision abort can leave ECON1.TXRTS set with EIR.TXIF clear) and issue 14 (an even value
+//! in ERXRDPT corrupts the receive buffer). The errata describe the symptoms, not the
+//! mechanism; how the simulator produces each symptom is its own choice and is stated on each
+//! field of [`Errata`]. All three are off by default.
+//!
 //! Not modelled: DMA, built-in self-test, MII scan, power save, the receive filters other than
-//! the CRC check, collisions and timing. The simulator has not been compared with a real chip.
+//! the CRC check, timing, and collisions other than the ones a test asks for with
+//! [`Enc28j60Sim::late_collisions`]. The simulator has not been compared with a real chip.
 //!
 //! generated_by: Claude Opus 5.5 (claude-opus-5-5)
 
@@ -175,6 +184,8 @@ pub struct SimConfig {
     pub clkrdy_after_reads: u32,
     /// MISTAT reads that return BUSY = 1 after each MII operation. Default 0.
     pub mii_busy_reads: u32,
+    /// Silicon errata to model as faults. Default: none.
+    pub errata: Errata,
 }
 
 impl Default for SimConfig {
@@ -184,8 +195,33 @@ impl Default for SimConfig {
             link_up: true,
             clkrdy_after_reads: 0,
             mii_busy_reads: 0,
+            errata: Errata::default(),
         }
     }
+}
+
+/// Silicon errata the simulator can model, each off by default. Issue numbers are those of the
+/// ENC28J60 Silicon Errata and Data Sheet Clarification, Microchip DS80349C, which lists all
+/// three as affecting revisions B1, B4, B5 and B7.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Errata {
+    /// Issue 12, "Transmit Logic": after a transmit abort the next transmit request may never
+    /// complete. Modelled as: after any abort, a rising ECON1.TXRTS leaves TXRTS set and sets
+    /// neither EIR.TXIF nor EIR.TXERIF, until the host sets ECON1.TXRST. The errata says the
+    /// stall "may" happen; the simulator makes it happen every time.
+    pub tx_stall_after_abort: bool,
+    /// Issue 13, "PHY": a late collision abort can fail to reset the transmit state machine,
+    /// leaving ECON1.TXRTS set and EIR.TXIF clear while EIR.TXERIF and the late collision bit
+    /// of the status vector are set. Modelled as: every abort leaves TXRTS set and TXIF clear.
+    /// The errata says this happens "in some cases"; the simulator makes it happen every time.
+    pub abort_leaves_txrts_set: bool,
+    /// Issue 14, "Memory (Ethernet Buffer)": an even value in ERXRDPT may corrupt the receive
+    /// buffer, including the next packet pointer and the receive status vector. Modelled as:
+    /// after ERXRDPT is written with an even value, the next packet the simulator writes into
+    /// the FIFO gets bit 0 of its next packet pointer flipped and its status vector zeroed. The
+    /// errata does not say what the corruption looks like; this shape is the simulator's
+    /// choice, picked so that a driver checking the header can see it.
+    pub even_erxrdpt_corrupts: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -226,6 +262,11 @@ pub struct Enc28j60Sim {
     clkrdy_countdown: u32,
     mii_busy_countdown: u32,
     fail_next_tx: bool,
+    late_collisions: u32,
+    stall_next_tx: bool,
+    tx_stalled: bool,
+    rx_corrupt_armed: bool,
+    tx_attempts: u32,
     transactions: Vec<Transaction>,
     transmitted: Vec<TxFrame>,
     errors: Vec<SimError>,
@@ -257,6 +298,11 @@ impl Enc28j60Sim {
             clkrdy_countdown: config.clkrdy_after_reads,
             mii_busy_countdown: 0,
             fail_next_tx: false,
+            late_collisions: 0,
+            stall_next_tx: false,
+            tx_stalled: false,
+            rx_corrupt_armed: false,
+            tx_attempts: 0,
             transactions: Vec::new(),
             transmitted: Vec::new(),
             errors: Vec::new(),
@@ -292,6 +338,8 @@ impl Enc28j60Sim {
         self.erxrdptl_latch = self.banks[0][usize::from(regmap::ERXRDPTL)];
         self.hw_write_ptr = self.reg16(0, regmap::ERXSTL);
         self.mii_busy_countdown = 0;
+        // Section 11.3: a System Reset includes a Transmit Only Reset.
+        self.tx_stalled = false;
         self.phy_reset();
     }
 
@@ -354,6 +402,17 @@ impl Enc28j60Sim {
         self.common[4] & 0x03
     }
 
+    /// Number of times ECON1.TXRTS has risen, including attempts that aborted or stalled.
+    pub fn transmit_attempts(&self) -> u32 {
+        self.tx_attempts
+    }
+
+    /// True while the transmit logic is stalled ([`Errata::tx_stall_after_abort`] or
+    /// [`stall_next_transmit`](Self::stall_next_transmit)); only ECON1.TXRST clears it.
+    pub fn transmit_stalled(&self) -> bool {
+        self.tx_stalled
+    }
+
     /// Raw value of a control register, without read side effects. `addr >= 1Bh` reads a
     /// common register whatever `bank` is.
     pub fn register(&self, bank: u8, addr: u8) -> u8 {
@@ -372,6 +431,11 @@ impl Enc28j60Sim {
     /// The buffer memory.
     pub fn buffer(&self) -> &[u8] {
         &self.buffer[..]
+    }
+
+    /// The buffer memory, writable, so a test can corrupt what the driver will read.
+    pub fn buffer_mut(&mut self) -> &mut [u8] {
+        &mut self.buffer[..]
     }
 
     /// True when the INT pin would be driven low: ESTAT.INT and EIE.INTIE (section 12.1).
@@ -405,6 +469,20 @@ impl Enc28j60Sim {
     /// without the done bit.
     pub fn fail_next_transmit(&mut self) {
         self.fail_next_tx = true;
+    }
+
+    /// Make each of the next `n` transmit attempts abort with a late collision: status vector
+    /// bit 29 set and bit 23 clear, ESTAT.TXABRT and EIR.TXERIF set (DS80349C issue 13).
+    /// ESTAT.LATECOL is left clear, which issue 15 says can happen.
+    pub fn late_collisions(&mut self, n: u32) {
+        self.late_collisions = n;
+    }
+
+    /// Make the next transmit request hang: ECON1.TXRTS stays set and neither EIR.TXIF nor
+    /// EIR.TXERIF sets, until the host sets ECON1.TXRST. This is a stimulus for a driver's
+    /// timeout path, not a chip behaviour the datasheet or errata describe.
+    pub fn stall_next_transmit(&mut self) {
+        self.stall_next_tx = true;
     }
 
     /// Receive `frame` (destination address to end of payload). The simulator appends a
@@ -453,9 +531,16 @@ impl Enc28j60Sim {
         let next = self.rx_advance(wr, padded);
 
         let byte_count = u16::try_from(frame.len()).unwrap_or(u16::MAX);
-        let status = self.rx_status(frame, crc_ok);
+        let mut status = self.rx_status(frame, crc_ok);
+        let mut next_field = next;
+        if self.rx_corrupt_armed {
+            // Errata issue 14, as modelled (see `Errata::even_erxrdpt_corrupts`).
+            self.rx_corrupt_armed = false;
+            next_field ^= 0x0001;
+            status = 0;
+        }
         let mut header = Vec::with_capacity(6);
-        header.extend_from_slice(&next.to_le_bytes());
+        header.extend_from_slice(&next_field.to_le_bytes());
         header.extend_from_slice(&byte_count.to_le_bytes());
         header.extend_from_slice(&status.to_le_bytes());
         let mut p = wr;
@@ -629,9 +714,11 @@ impl Enc28j60Sim {
                     return Err(SimError::Unsupported("DMA (ECON1.DMAST)"));
                 }
                 let mut new = new;
-                // Section 11.3: TXRST aborts a pending transmission.
+                // Section 11.3: TXRST aborts a pending transmission. It also ends a stall
+                // (DS80349C issue 12 work around).
                 if new & 0x80 != 0 {
                     new &= !0x08;
+                    self.tx_stalled = false;
                 }
                 // Section 11.4: RXRST clears RXEN.
                 if new & 0x40 != 0 {
@@ -676,6 +763,9 @@ impl Enc28j60Sim {
             (0, regmap::ERXRDPTH) => {
                 self.banks[0][usize::from(regmap::ERXRDPTL)] = self.erxrdptl_latch;
                 self.banks[0][usize::from(regmap::ERXRDPTH)] = new;
+                if self.config.errata.even_erxrdpt_corrupts && self.erxrdptl_latch & 1 == 0 {
+                    self.rx_corrupt_armed = true;
+                }
                 Ok(())
             }
             (2, regmap::MICMD) => {
@@ -799,12 +889,29 @@ impl Enc28j60Sim {
         }
         let control = self.buffer[usize::from(start)];
         let data = self.buffer[usize::from(start) + 1..=usize::from(end)].to_vec();
+        self.tx_attempts += 1;
+
+        if self.stall_next_tx || self.tx_stalled {
+            // TXRTS stays set and no flag sets: the request never completes.
+            self.stall_next_tx = false;
+            self.tx_stalled = true;
+            return Ok(());
+        }
 
         let mut tsv = [0u8; TSV_LEN as usize];
-        if self.fail_next_tx {
+        let late = self.late_collisions > 0;
+        let aborted = self.fail_next_tx || late;
+        if late {
+            self.late_collisions -= 1;
+            tsv[3] |= 0x20; // bit 29, late collision
+        }
+        if aborted {
             self.fail_next_tx = false;
             self.common[2] |= 0x02; // ESTAT.TXABRT
             self.common[1] |= 0x02; // EIR.TXERIF
+            if self.config.errata.tx_stall_after_abort {
+                self.tx_stalled = true;
+            }
         } else {
             let count = u16::try_from(self.wire_length(control, &data)).unwrap_or(u16::MAX);
             tsv[0..2].copy_from_slice(&count.to_le_bytes());
@@ -822,6 +929,10 @@ impl Enc28j60Sim {
         }
         for (i, b) in tsv.iter().enumerate() {
             self.buffer[usize::from(end) + 1 + i] = *b;
+        }
+        if aborted && self.config.errata.abort_leaves_txrts_set {
+            // Errata issue 13, as modelled: TXRTS stays set and TXIF stays clear.
+            return Ok(());
         }
         self.common[4] &= !0x08; // TXRTS clears
         self.common[1] |= 0x08; // EIR.TXIF
