@@ -21,7 +21,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo doc --workspace --no-deps
-      - run: cargo run -p chipsim-examples --bin enc28j60_loopback
+      - run: cargo run -p chipsim-examples --bin enc28j60_send_reinject
       - run: cargo run -p chipsim-examples --bin ds3231_clock
 
   no_std:

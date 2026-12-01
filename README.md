@@ -71,7 +71,7 @@ so its rows cite headings, figures, tables and pages. No datasheet text is copie
 Real output of the host examples, run on 2026-12-01 with rustc 1.99.1:
 
 ```console
-$ cargo run -q -p chipsim-examples --bin enc28j60_loopback
+$ cargo run -q -p chipsim-examples --bin enc28j60_send_reinject
 enc28j60: init done in 49 SPI transactions
 enc28j60: revision 0x06, link up true
 enc28j60: sent 60 bytes, TSV done=true broadcast=true bytes_on_wire=64

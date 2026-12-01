@@ -1,7 +1,9 @@
-//! ENC28J60 send and receive loopback against the simulator.
+//! ENC28J60 send, then receive of the same frame, against the simulator.
 //!
-//! Initialises the driver, sends one frame, feeds the captured frame back into the simulator's
-//! receive FIFO and reads it out again. Simulator only; no hardware.
+//! Initialises the driver and sends one frame. The chip does not loop it back: this program,
+//! acting as the test harness, takes the frame the simulator captured on transmit and injects
+//! it into the simulator's receive FIFO, then the driver reads it out again. Simulator only; no
+//! hardware.
 //!
 //! generated_by: Claude Opus 5.5 (claude-opus-5-5)
 
@@ -39,10 +41,11 @@ fn main() {
     let wire = &tx[0].data;
     println!("enc28j60: simulator captured {} bytes", wire.len());
 
+    // The harness, not the chip, re-injects the captured frame.
     let injected = eth.spi_mut().inject_frame(wire);
     assert_eq!(injected, Inject::Accepted);
     println!(
-        "enc28j60: looped back, EPKTCNT={}",
+        "enc28j60: harness re-injected the captured frame, EPKTCNT={}",
         eth.pending_packets().expect("count")
     );
 
@@ -54,6 +57,9 @@ fn main() {
         rx.status.received_ok(),
         rx.status.broadcast()
     );
-    assert_eq!(&buf[..rx.len], &frame[..]);
-    println!("enc28j60: loopback frame matches: true");
+    let matches = buf[..rx.len] == frame[..];
+    println!("enc28j60: received frame equals sent frame: {matches}");
+    if !matches {
+        std::process::exit(1);
+    }
 }
