@@ -2,9 +2,9 @@
 //!
 //! The driver is written against `embedded-hal` 1.0 [`SpiDevice`] and [`DelayNs`] and follows
 //! the datasheet, Microchip DS39662E. Section numbers in the documentation refer to that
-//! document. Where the driver follows the separate silicon errata instead, the item says so and
-//! is marked `UNVERIFIED against datasheet`, because the errata was not checked while this was
-//! written.
+//! document. Where the driver follows the separate silicon errata instead, the item cites the
+//! issue number in the ENC28J60 Silicon Errata and Data Sheet Clarification, Microchip
+//! DS80349C, which lists every issue cited here as affecting revisions B1, B4, B5 and B7.
 //!
 //! Testing: the driver has been exercised only against the `enc28j60-sim` simulator in this
 //! repository, never against a real chip.
@@ -48,8 +48,8 @@ use regs::{Bank, Group, PhyRegister, Register, opcode};
 
 /// Size of the on-chip buffer memory in bytes (section 3.2).
 pub const BUFFER_SIZE: u16 = 0x2000;
-/// First byte of the receive FIFO. Even, as section 6.1 recommends. The silicon errata also
-/// advises starting the receive buffer at `0000h` (UNVERIFIED against datasheet).
+/// First byte of the receive FIFO. Even, as section 6.1 recommends, and `0000h`, as the work
+/// around for errata issue 5 (DS80349C, "Receive buffer must start at 0000h") requires.
 pub const RX_START: u16 = 0x0000;
 /// Last byte of the receive FIFO, inclusive (section 3.2.1). Odd, so that the ERXRDPT errata
 /// workaround below always writes an odd value.
@@ -534,8 +534,8 @@ impl<SPI: SpiDevice> Enc28j60<SPI> {
     /// System reset over SPI (SRC, sections 4.2.7 and 11.2), then wait for ESTAT.CLKRDY.
     ///
     /// Waits 1 ms after the command. Section 11.2 asks for at least 50 us before PHY access;
-    /// the longer wait follows the silicon errata note that CLKRDY may not be valid right after
-    /// a soft reset (UNVERIFIED against datasheet).
+    /// errata issue 2 (DS80349C, "CLKRDY set early") says CLKRDY is not cleared by the reset
+    /// command and asks for a wait of at least 1 ms instead of polling.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Res<(), SPI> {
         self.spi.write(&[opcode::SRC]).map_err(Error::Spi)?;
         // Reset clears ECON1, so bank 0 is selected (Table 3-2 reset values).
@@ -654,8 +654,9 @@ impl<SPI: SpiDevice> Enc28j60<SPI> {
     /// `frame` starts at the destination address and ends with the payload; the MAC pads short
     /// frames to 60 bytes and appends the CRC (MACON3 as set by [`init`](Self::init)).
     ///
-    /// Sequence (section 7.1): reset the transmit logic (silicon errata workaround,
-    /// UNVERIFIED against datasheet), clear EIR.TXIF and TXERIF, write the per-packet control
+    /// Sequence (section 7.1): reset the transmit logic (work around for errata issue 12,
+    /// DS80349C, "Transmit abort may stall transmit logic"), then clear EIR.TXIF and TXERIF
+    /// after the reset as that issue asks, write the per-packet control
     /// byte and the frame at [`TX_START`], set ETXST and ETXND, set ECON1.TXRTS, poll until it
     /// clears, check ESTAT.TXABRT and read the transmit status vector from ETXND + 1.
     pub fn send(&mut self, frame: &[u8]) -> Res<TxStatus, SPI> {
@@ -703,7 +704,8 @@ impl<SPI: SpiDevice> Enc28j60<SPI> {
     /// Copy the next received frame into `buf`, without its CRC, and free its buffer space.
     ///
     /// Returns `Ok(None)` when EPKTCNT is zero. The driver checks EPKTCNT rather than
-    /// EIR.PKTIF, following the silicon errata (UNVERIFIED against datasheet).
+    /// EIR.PKTIF, the work around for errata issue 6 (DS80349C, "Receive Packet Pending
+    /// Interrupt Flag (PKTIF) unreliable").
     ///
     /// Sequence: read the 6-byte header at the next-packet pointer (next pointer, then the
     /// 4-byte receive status vector, section 7.2.2), read the frame (section 7.2.3), move
@@ -778,9 +780,9 @@ impl<SPI: SpiDevice> Enc28j60<SPI> {
 
 /// ERXRDPT value that frees everything before `next_packet`.
 ///
-/// Section 7.2.4 says to move ERXRDPT to the next packet pointer. The silicon errata says
-/// ERXRDPT must hold an odd value, so this writes `next_packet - 1`, or ERXND when the next
-/// packet starts at ERXST (UNVERIFIED against datasheet: from the errata workaround).
+/// Section 7.2.4 says to move ERXRDPT to the next packet pointer. Errata issue 14 (DS80349C,
+/// "Even values in ERXRDPT may corrupt receive buffer") says to write only odd values, and its
+/// Example 2 gives this rule: `next_packet - 1`, or ERXND when the next packet starts at ERXST.
 pub const fn rx_read_pointer(next_packet: u16) -> u16 {
     if next_packet == RX_START || next_packet > RX_END {
         RX_END

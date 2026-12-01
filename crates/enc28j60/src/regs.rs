@@ -3,8 +3,7 @@
 //! Every address and bit in this module was checked against the ENC28J60 datasheet,
 //! Microchip DS39662E: control register map Table 3-1, register summary Table 3-2, PHY register
 //! summary Table 3-3 and the SPI instruction set Table 4-1. Section numbers are given on each
-//! item. Values that come from the separate silicon errata and not from the datasheet are marked
-//! `UNVERIFIED against datasheet`.
+//! item. Nothing in this module depends on the separate silicon errata (DS80349C).
 
 /// SPI command opcodes, DS39662E Table 4-1 (section 4.2).
 ///

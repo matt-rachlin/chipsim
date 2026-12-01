@@ -165,8 +165,8 @@ pub enum Inject {
 /// Simulator settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimConfig {
-    /// EREVID value. Default `06h`, which the silicon errata lists for rev. B7
-    /// (UNVERIFIED against datasheet: the datasheet does not list revision values).
+    /// EREVID value. Default `06h`, the value Table 1 of the silicon errata (DS80349C) gives
+    /// for revision B7. The datasheet itself does not list revision values.
     pub revision: u8,
     /// Link state at power-on.
     pub link_up: bool,
