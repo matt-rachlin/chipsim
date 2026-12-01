@@ -73,6 +73,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ds3231-sim"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal",
+ "proptest",
+]
+
+[[package]]
 name = "embedded-hal"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
