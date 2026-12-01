@@ -1,0 +1,25 @@
+[package]
+name = "enc28j60"
+description = "no_std driver for the Microchip ENC28J60 10Base-T Ethernet controller over SPI (embedded-hal 1.0)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+keywords = ["enc28j60", "ethernet", "embedded-hal", "no-std", "driver"]
+categories = ["embedded", "no-std", "hardware-support"]
+
+[features]
+default = []
+defmt = ["dep:defmt"]
+
+[dependencies]
+embedded-hal.workspace = true
+defmt = { workspace = true, optional = true }
+
+[dev-dependencies]
+enc28j60-sim.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true
