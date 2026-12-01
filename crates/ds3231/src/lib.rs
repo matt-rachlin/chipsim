@@ -13,7 +13,7 @@
 //!
 //! Every register access is one `I2c` call at address [`regs::ADDRESS`]: a write of the word
 //! address followed by the data for writes, and a write of the word address followed by a
-//! repeated START and a read for reads (Figures 3 and 5, page 16). Multi-byte values use the
+//! repeated START and a read for reads (Figure 3, page 16, and Figure 5, page 17). Multi-byte values use the
 //! chip's pointer auto-increment, so the time is written and read in one transaction and is
 //! consistent ("Address Map", page 11).
 //!

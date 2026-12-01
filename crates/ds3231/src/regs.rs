@@ -5,7 +5,7 @@
 //! (page 12), "Control Register (0Eh)" (page 13), "Status Register (0Fh)" (page 14), "Aging
 //! Offset (10h)" (page 14) and "Temperature Registers (11h–12h)" (page 15).
 
-/// 7-bit I2C address `1101000` (Figures 3, 4 and 5, page 16).
+/// 7-bit I2C address `1101000` (Figures 3 and 4, page 16, and Figure 5, page 17).
 pub const ADDRESS: u8 = 0x68;
 
 /// Seconds, BCD 00 to 59.

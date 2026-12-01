@@ -40,7 +40,7 @@ fn pointer_auto_increments_and_wraps_after_12h() {
 }
 
 #[test]
-fn write_wraps_from_12h_into_seconds_and_is_refused_on_read_only() {
+fn write_into_temperature_is_refused_and_changes_nothing() {
     let mut sim = Ds3231Sim::new();
     // 10h aging, then 11h temperature: refused, nothing changes.
     assert_eq!(

@@ -66,7 +66,9 @@ pub enum SimError {
         /// 7-bit address used.
         address: u8,
     },
-    /// The pointer byte was above `12h`. The datasheet defines no register there.
+    /// The pointer byte was above `12h`. The datasheet defines no register there and does not
+    /// say what the chip does with such a pointer (UNVERIFIED against datasheet); the simulator
+    /// refuses it.
     BadPointer(u8),
     /// Write to a read-only register (the temperature registers).
     ReadOnlyRegister {
@@ -493,7 +495,9 @@ impl Ds3231Sim {
                 }
                 Operation::Read(buf) => {
                     if prev_write {
-                        // Repeated START: the user buffer is synchronised again.
+                        // Repeated START: the user buffer is synchronised again. The datasheet
+                        // says "on any START"; that this includes a repeated START is the
+                        // simulator's reading (UNVERIFIED against datasheet).
                         self.buffer.copy_from_slice(&regs.r[..7]);
                     }
                     for b in buf.iter_mut() {
@@ -510,7 +514,8 @@ impl Ds3231Sim {
             return Err(SimError::ConversionBusy);
         }
         // CONV cannot be cleared by the host while a conversion runs: it "remains at a 1 from
-        // the time it is written until the conversion is finished".
+        // the time it is written until the conversion is finished". That a written 0 is ignored
+        // is the simulator's reading of that sentence (UNVERIFIED against datasheet).
         if old_control & bit::CONV != 0 && new_control & bit::CONV == 0 {
             regs.r[usize::from(addr::CONTROL)] |= bit::CONV;
         }
