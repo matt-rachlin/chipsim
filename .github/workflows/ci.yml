@@ -31,3 +31,5 @@ jobs:
       # Driver crates only; the simulators need std. Add each new driver crate here.
       - run: cargo build -p enc28j60 --no-default-features --target thumbv7em-none-eabihf
       - run: cargo build -p enc28j60 --no-default-features --features defmt --target thumbv7em-none-eabihf
+      - run: cargo build -p ds3231 --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo build -p ds3231 --no-default-features --features defmt --target thumbv7em-none-eabihf

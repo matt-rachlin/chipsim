@@ -73,6 +73,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ds3231"
+version = "0.1.0"
+dependencies = [
+ "defmt",
+ "ds3231-sim",
+ "embedded-hal",
+ "proptest",
+]
+
+[[package]]
 name = "ds3231-sim"
 version = "0.1.0"
 dependencies = [
