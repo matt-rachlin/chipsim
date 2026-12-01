@@ -12,6 +12,7 @@ enc28j60.workspace = true
 enc28j60-sim.workspace = true
 ds3231.workspace = true
 ds3231-sim.workspace = true
+embedded-hal.workspace = true
 
 [lints]
 workspace = true

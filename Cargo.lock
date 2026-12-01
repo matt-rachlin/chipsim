@@ -47,6 +47,7 @@ version = "0.1.0"
 dependencies = [
  "ds3231",
  "ds3231-sim",
+ "embedded-hal",
  "enc28j60",
  "enc28j60-sim",
 ]
